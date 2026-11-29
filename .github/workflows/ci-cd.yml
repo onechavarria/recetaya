@@ -62,6 +62,7 @@ jobs:
     needs: [build-test, lambda-build]
     runs-on: ubuntu-latest
     environment: academy
+    timeout-minutes: 30
     concurrency:
       group: recetaya-cloud
       cancel-in-progress: false
@@ -72,6 +73,9 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
       AWS_PAGER: ''
+      S3_BUCKET: recetaya-comprobantes-ev3
+      SQS_QUEUE: recetaya-eventos
+      LAMBDA_FUNCTION: recetaya-comprobante
       LAMBDA_ROLE_ARN: ${{ vars.LAMBDA_ROLE_ARN }}
       SSH_HOST: ${{ vars.SSH_HOST }}
       SSH_USER: ${{ vars.SSH_USER }}
@@ -91,37 +95,55 @@ jobs:
           aws sts get-caller-identity
           status=$(aws apigatewayv2 get-vpc-link --vpc-link-id "$VPC_LINK_ID" --query VpcLinkStatus --output text)
           test "$status" = AVAILABLE
-      - name: Provisionar S3, SQS y Lambda
+      - name: Reutilizar S3 y SQS y actualizar Lambda
         run: |
           set -euo pipefail
-          account=$(aws sts get-caller-identity --query Account --output text)
-          bucket="recetaya-${account}-${AWS_REGION}"
-          if ! aws s3api head-bucket --bucket "$bucket" 2>/dev/null; then
-            if [[ "$AWS_REGION" == us-east-1 ]]; then
-              aws s3api create-bucket --bucket "$bucket"
-            else
-              aws s3api create-bucket --bucket "$bucket" --create-bucket-configuration LocationConstraint="$AWS_REGION"
+          aws s3api head-bucket --bucket "$S3_BUCKET"
+          url=$(aws sqs get-queue-url --queue-name "$SQS_QUEUE" --query QueueUrl --output text)
+          arn=$(aws sqs get-queue-attributes --queue-url "$url" --attribute-names QueueArn --query Attributes.QueueArn --output text)
+          visibility=$(aws sqs get-queue-attributes --queue-url "$url" --attribute-names VisibilityTimeout --query Attributes.VisibilityTimeout --output text)
+          if (( visibility < 180 )); then
+            aws sqs set-queue-attributes --queue-url "$url" --attributes VisibilityTimeout=180
+          fi
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+          role=$(aws lambda get-function-configuration --function-name "$LAMBDA_FUNCTION" --query Role --output text)
+          test "$role" = "$LAMBDA_ROLE_ARN"
+          aws lambda update-function-code --function-name "$LAMBDA_FUNCTION" --zip-file fileb://lambda-artifact/recetaya-lambda.jar >/dev/null
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+          aws lambda update-function-configuration --function-name "$LAMBDA_FUNCTION" --runtime java21 --handler cl.recetaya.lambda.RecetaHandler::handleRequest --memory-size 512 --environment "Variables={BUCKET=$S3_BUCKET}" --timeout 30 >/dev/null
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+          mapping=$(aws lambda list-event-source-mappings --function-name "$LAMBDA_FUNCTION" --event-source-arn "$arn" --query 'EventSourceMappings[0].UUID' --output text)
+          if [[ "$mapping" == None ]]; then
+            mapping=$(aws lambda create-event-source-mapping --function-name "$LAMBDA_FUNCTION" --event-source-arn "$arn" --batch-size 1 --enabled --query UUID --output text)
+          else
+            state=$(aws lambda get-event-source-mapping --uuid "$mapping" --query State --output text)
+            if [[ "$state" != Enabled ]]; then
+              aws lambda update-event-source-mapping --uuid "$mapping" --enabled --batch-size 1 >/dev/null
             fi
           fi
-          aws s3api put-public-access-block --bucket "$bucket" --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-          url=$(aws sqs create-queue --queue-name recetaya-eventos --attributes VisibilityTimeout=180 --query QueueUrl --output text)
-          arn=$(aws sqs get-queue-attributes --queue-url "$url" --attribute-names QueueArn --query Attributes.QueueArn --output text)
-          if aws lambda get-function --function-name recetaya-comprobante >/dev/null 2>&1; then
-            aws lambda update-function-code --function-name recetaya-comprobante --zip-file fileb://lambda-artifact/recetaya-lambda.jar >/dev/null
-            aws lambda wait function-updated --function-name recetaya-comprobante
-            aws lambda update-function-configuration --function-name recetaya-comprobante --runtime java21 --handler cl.recetaya.lambda.RecetaHandler::handleRequest --memory-size 512 --environment "Variables={BUCKET=$bucket}" --timeout 30 >/dev/null
-          else
-            aws lambda create-function --function-name recetaya-comprobante --runtime java21 --handler cl.recetaya.lambda.RecetaHandler::handleRequest --role "$LAMBDA_ROLE_ARN" --memory-size 512 --timeout 30 --zip-file fileb://lambda-artifact/recetaya-lambda.jar --environment "Variables={BUCKET=$bucket}" >/dev/null
-          fi
-          aws lambda wait function-active --function-name recetaya-comprobante
-          aws lambda wait function-updated --function-name recetaya-comprobante
-          mapping=$(aws lambda list-event-source-mappings --function-name recetaya-comprobante --event-source-arn "$arn" --query 'EventSourceMappings[0].UUID' --output text)
-          if [[ "$mapping" == None ]]; then
-            aws lambda create-event-source-mapping --function-name recetaya-comprobante --event-source-arn "$arn" --batch-size 1 >/dev/null
-          else
-            aws lambda update-event-source-mapping --uuid "$mapping" --enabled --batch-size 1 >/dev/null
-          fi
+          for i in $(seq 1 30); do
+            state=$(aws lambda get-event-source-mapping --uuid "$mapping" --query State --output text)
+            [[ "$state" == Enabled ]] && break
+            sleep 5
+          done
+          test "$state" = Enabled
           echo "QUEUE_URL=$url" >> "$GITHUB_ENV"
+          echo "S3, SQS y Lambda: configurados" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verificar metadatos IMDSv2 de EC2
+        run: |
+          set -euo pipefail
+          instance=$(aws ec2 describe-instances --filters "Name=ip-address,Values=$SSH_HOST" "Name=instance-state-name,Values=running" --query 'Reservations[0].Instances[0].InstanceId' --output text)
+          test "$instance" != None
+          hop=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].MetadataOptions.HttpPutResponseHopLimit' --output text)
+          if [[ "$hop" != 2 ]]; then
+            aws ec2 modify-instance-metadata-options --instance-id "$instance" --http-endpoint enabled --http-tokens required --http-put-response-hop-limit 2 >/dev/null
+          fi
+          for i in $(seq 1 20); do
+            state=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].MetadataOptions.State' --output text)
+            [[ "$state" == applied ]] && break
+            sleep 3
+          done
+          test "$state" = applied
       - name: Autorizar SSH temporal del runner
         run: |
           set -euo pipefail
@@ -146,19 +168,31 @@ jobs:
           chmod 600 ~/.ssh/id_rsa
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           host="$SSH_USER@$SSH_HOST"
+          cat > ~/.ssh/config <<'SSHCONF'
+          Host *
+            BatchMode yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+            ServerAliveInterval 15
+            ServerAliveCountMax 3
+          SSHCONF
+          chmod 600 ~/.ssh/config
           ssh "$host" 'mkdir -p ~/recetaya && docker info --format "{{.Swarm.LocalNodeState}}" | grep -x active'
-          scp docker-compose.yml "$host:~/recetaya/"
-          export REGISTRY="ghcr.io/${GITHUB_REPOSITORY,,}" TAG="$GITHUB_SHA" BIND_ADDR=0.0.0.0 H2_CONSOLE_ENABLED=true
+          # Swarm usa routing mesh; no necesita una IP de bind en los puertos.
+          sed 's/${BIND_ADDR:-127.0.0.1}://g' docker-compose.yml > "$RUNNER_TEMP/docker-compose.yml"
+          scp "$RUNNER_TEMP/docker-compose.yml" "$host:~/recetaya/"
+          export REGISTRY="ghcr.io/${GITHUB_REPOSITORY,,}" TAG="$GITHUB_SHA" BIND_ADDR=0.0.0.0 H2_CONSOLE_ENABLED=false
           {
             python -c 'import os,shlex; keys="REGISTRY TAG DB_ROOT_PASSWORD DB_USUARIO_PASSWORD DB_RECETA_PASSWORD DB_INVENTARIO_PASSWORD DB_DISPENSACION_PASSWORD QUEUE_URL AWS_REGION BIND_ADDR H2_CONSOLE_ENABLED".split(); assert all(os.environ[k] for k in keys); print("\n".join("export "+k+"="+shlex.quote(os.environ[k]) for k in keys))'
             printf 'echo %q | docker login ghcr.io -u %q --password-stdin\n' "$TOKEN" "$GITHUB_ACTOR"
             echo 'cd ~/recetaya && docker stack deploy --with-registry-auth --detach=true -c docker-compose.yml recetaya'
+            echo 'docker logout ghcr.io >/dev/null'
           } | ssh "$host" bash -se
           ssh "$host" bash -se <<'REMOTE'
           for i in $(seq 1 60); do
-            ready=$(docker stack services recetaya --format '{{.Replicas}}' | grep -Ec '^([1-9][0-9]*)/\1$' || true)
+            ready=$(docker stack services recetaya --format '{{.Replicas}}' | awk -F/ '$1 == $2 && $2 > 0 {n++} END {print n+0}')
             if [[ "$ready" == 8 ]]; then
-              if curl -fsS http://127.0.0.1:8081/api/usuarios >/dev/null && curl -fsS http://127.0.0.1:8082/api/recetas >/dev/null && curl -fsS http://127.0.0.1:8083/api/inventarios >/dev/null && curl -fsS http://127.0.0.1:8084/api/dispensaciones >/dev/null; then
+              if curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8081/api/usuarios >/dev/null && curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8082/api/recetas >/dev/null && curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8083/api/inventarios >/dev/null && curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8084/api/dispensaciones >/dev/null; then
                 docker stack services recetaya
                 exit 0
               fi
