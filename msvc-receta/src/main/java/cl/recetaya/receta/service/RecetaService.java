@@ -149,7 +149,7 @@ public class RecetaService {
                     "Cambio de estado no permitido");
         }
 
-        // Guarda el nuevo estado de la receta en H2.
+        // Guarda el nuevo estado de la receta en la base de datos.
         receta.setEstado(estado);
         return repository.save(receta);
     }

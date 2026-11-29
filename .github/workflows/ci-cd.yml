@@ -1,0 +1,253 @@
+name: RecetaYa CI/CD
+
+on:
+  push:
+    branches: [main, develop, 'feature/**']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [usuario, receta, inventario, dispensacion]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: msvc-${{ matrix.service }}/pom.xml
+      - name: Compilar y probar
+        run: mvn -B -f msvc-${{ matrix.service }}/pom.xml verify
+      - name: Construir imagen
+        run: docker build -t recetaya-test msvc-${{ matrix.service }}
+      - name: Publicar imagen en GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/msvc-${{ matrix.service }}:$GITHUB_SHA"
+          docker tag recetaya-test "$image"
+          docker push "$image"
+
+  lambda-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: recetaya-lambda/pom.xml
+      - name: Compilar y probar Lambda
+        run: mvn -B -f recetaya-lambda/pom.xml verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recetaya-lambda
+          path: recetaya-lambda/target/recetaya-lambda.jar
+          if-no-files-found: error
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build-test, lambda-build]
+    runs-on: ubuntu-latest
+    environment: academy
+    timeout-minutes: 30
+    concurrency:
+      group: recetaya-cloud
+      cancel-in-progress: false
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+      AWS_PAGER: ''
+      S3_BUCKET: recetaya-comprobantes-ev3
+      SQS_QUEUE: recetaya-eventos
+      LAMBDA_FUNCTION: recetaya-comprobante
+      LAMBDA_ROLE_ARN: ${{ vars.LAMBDA_ROLE_ARN }}
+      SSH_HOST: ${{ vars.SSH_HOST }}
+      SSH_USER: ${{ vars.SSH_USER }}
+      EC2_SG_ID: ${{ vars.EC2_SG_ID }}
+      VPC_LINK_ID: ${{ vars.VPC_LINK_ID }}
+      ALB_LISTENER_ARN: ${{ vars.ALB_LISTENER_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: recetaya-lambda
+          path: lambda-artifact
+      - name: Validar credenciales y configuración
+        run: |
+          set -euo pipefail
+          : "${AWS_REGION:?}" "${LAMBDA_ROLE_ARN:?}" "${SSH_HOST:?}" "${SSH_USER:?}" "${EC2_SG_ID:?}" "${VPC_LINK_ID:?}" "${ALB_LISTENER_ARN:?}"
+          aws sts get-caller-identity
+          status=$(aws apigatewayv2 get-vpc-link --vpc-link-id "$VPC_LINK_ID" --query VpcLinkStatus --output text)
+          test "$status" = AVAILABLE
+      - name: Reutilizar S3 y SQS y actualizar Lambda
+        run: |
+          set -euo pipefail
+          aws s3api head-bucket --bucket "$S3_BUCKET"
+          url=$(aws sqs get-queue-url --queue-name "$SQS_QUEUE" --query QueueUrl --output text)
+          arn=$(aws sqs get-queue-attributes --queue-url "$url" --attribute-names QueueArn --query Attributes.QueueArn --output text)
+          visibility=$(aws sqs get-queue-attributes --queue-url "$url" --attribute-names VisibilityTimeout --query Attributes.VisibilityTimeout --output text)
+          if (( visibility < 180 )); then
+            aws sqs set-queue-attributes --queue-url "$url" --attributes VisibilityTimeout=180
+          fi
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+          role=$(aws lambda get-function-configuration --function-name "$LAMBDA_FUNCTION" --query Role --output text)
+          test "$role" = "$LAMBDA_ROLE_ARN"
+          aws lambda update-function-code --function-name "$LAMBDA_FUNCTION" --zip-file fileb://lambda-artifact/recetaya-lambda.jar >/dev/null
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+          aws lambda update-function-configuration --function-name "$LAMBDA_FUNCTION" --runtime java21 --handler cl.recetaya.lambda.RecetaHandler::handleRequest --memory-size 512 --environment "Variables={BUCKET=$S3_BUCKET}" --timeout 30 >/dev/null
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+          mapping=$(aws lambda list-event-source-mappings --function-name "$LAMBDA_FUNCTION" --event-source-arn "$arn" --query 'EventSourceMappings[0].UUID' --output text)
+          if [[ "$mapping" == None ]]; then
+            mapping=$(aws lambda create-event-source-mapping --function-name "$LAMBDA_FUNCTION" --event-source-arn "$arn" --batch-size 1 --enabled --query UUID --output text)
+          else
+            state=$(aws lambda get-event-source-mapping --uuid "$mapping" --query State --output text)
+            if [[ "$state" != Enabled ]]; then
+              aws lambda update-event-source-mapping --uuid "$mapping" --enabled --batch-size 1 >/dev/null
+            fi
+          fi
+          for i in $(seq 1 30); do
+            state=$(aws lambda get-event-source-mapping --uuid "$mapping" --query State --output text)
+            [[ "$state" == Enabled ]] && break
+            sleep 5
+          done
+          test "$state" = Enabled
+          echo "QUEUE_URL=$url" >> "$GITHUB_ENV"
+          echo "S3, SQS y Lambda: configurados" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verificar metadatos IMDSv2 de EC2
+        run: |
+          set -euo pipefail
+          instance=$(aws ec2 describe-instances --filters "Name=ip-address,Values=$SSH_HOST" "Name=instance-state-name,Values=running" --query 'Reservations[0].Instances[0].InstanceId' --output text)
+          test "$instance" != None
+          hop=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].MetadataOptions.HttpPutResponseHopLimit' --output text)
+          if [[ "$hop" != 2 ]]; then
+            aws ec2 modify-instance-metadata-options --instance-id "$instance" --http-endpoint enabled --http-tokens required --http-put-response-hop-limit 2 >/dev/null
+          fi
+          for i in $(seq 1 20); do
+            state=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].MetadataOptions.State' --output text)
+            [[ "$state" == applied ]] && break
+            sleep 3
+          done
+          test "$state" = applied
+      - name: Autorizar SSH temporal del runner
+        run: |
+          set -euo pipefail
+          ip=$(curl -4fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+          rule=$(aws ec2 authorize-security-group-ingress --group-id "$EC2_SG_ID" --protocol tcp --port 22 --cidr "$ip/32" --query 'SecurityGroupRules[0].SecurityGroupRuleId' --output text)
+          echo "TEMP_SSH_RULE=$rule" >> "$GITHUB_ENV"
+      - name: Desplegar Docker Swarm en EC2
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DB_ROOT_PASSWORD: ${{ secrets.DB_ROOT_PASSWORD }}
+          DB_USUARIO_PASSWORD: ${{ secrets.DB_USUARIO_PASSWORD }}
+          DB_RECETA_PASSWORD: ${{ secrets.DB_RECETA_PASSWORD }}
+          DB_INVENTARIO_PASSWORD: ${{ secrets.DB_INVENTARIO_PASSWORD }}
+          DB_DISPENSACION_PASSWORD: ${{ secrets.DB_DISPENSACION_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          host="$SSH_USER@$SSH_HOST"
+          cat > ~/.ssh/config <<'SSHCONF'
+          Host *
+            BatchMode yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+            ServerAliveInterval 15
+            ServerAliveCountMax 3
+          SSHCONF
+          chmod 600 ~/.ssh/config
+          ssh "$host" 'mkdir -p ~/recetaya && docker info --format "{{.Swarm.LocalNodeState}}" | grep -x active'
+          # Swarm usa routing mesh; no necesita una IP de bind en los puertos.
+          sed 's/${BIND_ADDR:-127.0.0.1}://g' docker-compose.yml > "$RUNNER_TEMP/docker-compose.yml"
+          scp "$RUNNER_TEMP/docker-compose.yml" "$host:~/recetaya/"
+          export REGISTRY="ghcr.io/${GITHUB_REPOSITORY,,}" TAG="$GITHUB_SHA" BIND_ADDR=0.0.0.0 H2_CONSOLE_ENABLED=false
+          {
+            python -c 'import os,shlex; keys="REGISTRY TAG DB_ROOT_PASSWORD DB_USUARIO_PASSWORD DB_RECETA_PASSWORD DB_INVENTARIO_PASSWORD DB_DISPENSACION_PASSWORD QUEUE_URL AWS_REGION BIND_ADDR H2_CONSOLE_ENABLED".split(); assert all(os.environ[k] for k in keys); print("\n".join("export "+k+"="+shlex.quote(os.environ[k]) for k in keys))'
+            printf 'echo %q | docker login ghcr.io -u %q --password-stdin\n' "$TOKEN" "$GITHUB_ACTOR"
+            echo 'cd ~/recetaya && docker stack deploy --with-registry-auth --detach=true -c docker-compose.yml recetaya'
+            echo 'docker logout ghcr.io >/dev/null'
+          } | ssh "$host" bash -se
+          ssh "$host" bash -se <<'REMOTE'
+          for i in $(seq 1 60); do
+            ready=$(docker stack services recetaya --format '{{.Replicas}}' | awk -F/ '$1 == $2 && $2 > 0 {n++} END {print n+0}')
+            if [[ "$ready" == 8 ]]; then
+              if curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8081/api/usuarios >/dev/null && curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8082/api/recetas >/dev/null && curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8083/api/inventarios >/dev/null && curl --connect-timeout 3 --max-time 8 -fsS http://127.0.0.1:8084/api/dispensaciones >/dev/null; then
+                docker stack services recetaya
+                exit 0
+              fi
+            fi
+            sleep 10
+          done
+          docker stack ps recetaya --no-trunc
+          exit 1
+          REMOTE
+      - name: Configurar Amazon API Gateway
+        run: |
+          set -euo pipefail
+          api=$(aws apigatewayv2 get-apis --query "Items[?Name=='recetaya-api' && ProtocolType=='HTTP'].ApiId | [0]" --output text)
+          if [[ "$api" == None ]]; then
+            api=$(aws apigatewayv2 create-api --name recetaya-api --protocol-type HTTP --query ApiId --output text)
+          fi
+          integration=$(aws apigatewayv2 get-integrations --api-id "$api" --query "Items[?Description=='recetaya-alb'].IntegrationId | [0]" --output text)
+          args=(--api-id "$api" --integration-type HTTP_PROXY --integration-method ANY --connection-type VPC_LINK --connection-id "$VPC_LINK_ID" --integration-uri "$ALB_LISTENER_ARN" --payload-format-version 1.0 --request-parameters '{"overwrite:path":"$request.path"}' --description recetaya-alb)
+          if [[ "$integration" == None ]]; then
+            integration=$(aws apigatewayv2 create-integration "${args[@]}" --query IntegrationId --output text)
+          else
+            aws apigatewayv2 update-integration --integration-id "$integration" "${args[@]}" >/dev/null
+          fi
+          for resource in usuarios recetas inventarios dispensaciones; do
+            for path in "/api/$resource" "/api/$resource/{proxy+}"; do
+              key="ANY $path"
+              route=$(aws apigatewayv2 get-routes --api-id "$api" --query "Items[?RouteKey=='$key'].RouteId | [0]" --output text)
+              if [[ "$route" == None ]]; then
+                aws apigatewayv2 create-route --api-id "$api" --route-key "$key" --authorization-type AWS_IAM --target "integrations/$integration" >/dev/null
+              else
+                aws apigatewayv2 update-route --api-id "$api" --route-id "$route" --authorization-type AWS_IAM --target "integrations/$integration" >/dev/null
+              fi
+            done
+          done
+          if aws apigatewayv2 get-stage --api-id "$api" --stage-name '$default' >/dev/null 2>&1; then
+            aws apigatewayv2 update-stage --api-id "$api" --stage-name '$default' --auto-deploy >/dev/null
+          else
+            aws apigatewayv2 create-stage --api-id "$api" --stage-name '$default' --auto-deploy >/dev/null
+          fi
+          endpoint=$(aws apigatewayv2 get-api --api-id "$api" --query ApiEndpoint --output text)
+          echo "API_ENDPOINT=$endpoint" >> "$GITHUB_ENV"
+          echo "API Gateway: $endpoint" >> "$GITHUB_STEP_SUMMARY"
+      - name: Validar endpoints públicos con AWS SigV4
+        run: |
+          set -euo pipefail
+          for resource in usuarios recetas inventarios dispensaciones; do
+            url="$API_ENDPOINT/api/$resource"
+            curl --retry 10 --retry-delay 5 --retry-all-errors --max-time 20 -fsS \
+              --aws-sigv4 "aws:amz:$AWS_REGION:execute-api" \
+              --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+              -H "x-amz-security-token: $AWS_SESSION_TOKEN" "$url" >/dev/null
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "$url")
+            test "$code" = 403 || test "$code" = 401
+            echo "$resource: autenticado OK; sin firma $code"
+          done
+      - name: Revocar SSH temporal
+        if: always() && env.TEMP_SSH_RULE != ''
+        run: aws ec2 revoke-security-group-ingress --group-id "$EC2_SG_ID" --security-group-rule-ids "$TEMP_SSH_RULE"
