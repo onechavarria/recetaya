@@ -1,445 +1,120 @@
-<div align="center">
+# 💊 RecetaYa | Cloud Native EV3
 
-# 💊 RecetaYa
+Gestión de recetas médicas, usuarios, inventario y dispensaciones.
 
-### Gestión digital de recetas médicas · Arquitectura de microservicios con Spring Boot y H2
-
-![Java](https://img.shields.io/badge/Java-21-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white)
-![Spring Boot](https://img.shields.io/badge/Spring_Boot-4.1.1-6DB33F?style=for-the-badge&logo=springboot&logoColor=white)
-![Maven](https://img.shields.io/badge/Apache_Maven-Build-C71A36?style=for-the-badge&logo=apachemaven&logoColor=white)
-![H2](https://img.shields.io/badge/H2-Database-09476B?style=for-the-badge)
-![JPA](https://img.shields.io/badge/Spring_Data-JPA-6DB33F?style=for-the-badge&logo=spring&logoColor=white)
-![Hibernate](https://img.shields.io/badge/Hibernate-ORM-59666C?style=for-the-badge&logo=hibernate&logoColor=white)
-![REST](https://img.shields.io/badge/REST-API-0088CC?style=for-the-badge)
-![Postman](https://img.shields.io/badge/Postman-Testing-FF6C37?style=for-the-badge&logo=postman&logoColor=white)
-![Git](https://img.shields.io/badge/Git-Version_Control-F05032?style=for-the-badge&logo=git&logoColor=white)
-
-**Proyecto académico — Java: Diseño y Construcción de Soluciones Nativas en Nube (JVY0101)**
-
-</div>
-
----
-
-## 📖 Descripción
-
-**RecetaYa** es un sistema académico para digitalizar la emisión y dispensación de recetas médicas en una cadena de farmacias. Permite registrar médicos y farmacéuticos, emitir recetas, administrar existencias de medicamentos por sucursal y registrar entregas.
-
-El backend está dividido en **cuatro microservicios independientes**, desarrollados con **Java 21**, **Spring Boot 4.1.1** y **Maven**. Cada uno expone una API REST y tiene una base **H2 en memoria**. La comunicación local entre servicios se realiza mediante **Spring `RestClient`** y JSON.
-
-> **Alcance de esta versión:** demostración académica local, sin interfaz frontend, JWT, AWS, API Gateway ni mensajería asíncrona. El caso original contempla autenticación/autorización y reserva asíncrona con SQS y Lambda; **esas funciones no están implementadas** aquí.
-
-## 🧰 Stack tecnológico y dependencias
-
-| Tecnología / dependencia | Uso |
-|---|---|
-| Java 21 | Lenguaje de programación |
-| Spring Boot 4.1.1 | Desarrollo de las aplicaciones |
-| Spring Web / Spring MVC | Controladores y endpoints REST |
-| Spring `RestClient` | Llamadas HTTP entre microservicios |
-| Spring Data JPA | Repositorios y persistencia |
-| Hibernate | Mapeo objeto-relacional (ORM) |
-| H2 Database | Base de datos relacional en memoria |
-| Bean Validation | Validaciones como `@NotNull`, `@NotBlank` y `@Min` |
-| Lombok | Dependencia disponible; las entidades mostradas usan métodos explícitos cuando procede |
-| Apache Maven / Maven Wrapper | Compilación, pruebas y empaquetado |
-| Postman | Pruebas de endpoints REST |
-| Git y GitHub | Versionamiento y entrega |
-| VS Code | Entorno de desarrollo |
-
-## 🏗️ Arquitectura
+**Java 21 · Spring Boot 4.0 · MySQL 8.4 · H2 Console · Docker Swarm · GitHub Actions · AWS**
 
 ```mermaid
-flowchart TB
-    C[Postman / Cliente HTTP]
-    C --> U[msvc-usuario :8081]
-    C --> R[msvc-receta :8082]
-    C --> I[msvc-inventario :8083]
-    C --> D[msvc-dispensacion :8084]
-    R -- "GET /api/usuarios/{id}" --> U
-    D -- "Valida farmacéutico" --> U
-    D -- "Consulta y actualiza receta" --> R
-    D -- "Consulta y descuenta stock reservado" --> I
-    U --> HU[(H2 usuariosdb)]
-    R --> HR[(H2 recetasdb)]
-    I --> HI[(H2 inventariodb)]
-    D --> HD[(H2 dispensacionesdb)]
+flowchart LR
+    P[Postman / SigV4] --> G[Amazon API Gateway]
+    G --> V[VPC Link / ALB interno]
+    subgraph E[EC2 - Swarm manager]
+        V --> U[Usuario :8081]
+        V --> R[Receta :8082]
+        V --> I[Inventario :8083]
+        V --> D[Dispensación :8084]
+        U --> MU[(MySQL usuario)]
+        R --> MR[(MySQL receta)]
+        I --> MI[(MySQL inventario)]
+        D --> MD[(MySQL dispensación)]
+        R --> U
+        D --> U & R & I
+    end
+    R --> Q[Amazon SQS]
+    Q --> L[AWS Lambda]
+    L --> S[Amazon S3 privado]
+    CI[GitHub Actions] --> E
+    CI --> G & Q & L & S
 ```
 
-**Separación de responsabilidades:** cada microservicio dispone de sus propias capas `controller`, `service`, `repository`, `model` y de DTOs para respuestas e integración. **Ningún microservicio accede directamente a las tablas de otro.**
+## 1. Ejecución local
 
-### Microservicios
+Un solo `docker-compose.yml` sirve para Compose y Swarm. Cada servicio tiene un MySQL, usuario, red privada y volumen propios. H2 en memoria queda como configuración predeterminada de Maven; Compose activa el perfil `mysql`.
 
-| Servicio | Puerto | Base H2 | Función principal |
-|---|---:|---|---|
-| `msvc-usuario` | `8081` | `usuariosdb` | Gestión de usuarios con roles `MEDICO` y `FARMACEUTICO` |
-| `msvc-receta` | `8082` | `recetasdb` | Emisión y consulta de recetas; validación del médico |
-| `msvc-inventario` | `8083` | `inventariodb` | Catálogo por sucursal, stock disponible y reservado |
-| `msvc-dispensacion` | `8084` | `dispensacionesdb` | Validación del farmacéutico y entrega de recetas reservadas |
-
-## 📂 Estructura del proyecto
-
-```text
-RecetaYa/
-├── .vscode/                         # Configuración local de VS Code (opcional)
-├── msvc-usuario/
-│   ├── pom.xml
-│   └── src/main/
-│       ├── java/cl/recetaya/usuario/
-│       │   ├── controller/
-│       │   ├── dto/
-│       │   ├── model/
-│       │   ├── repository/
-│       │   ├── service/
-│       │   └── MsvcUsuarioApplication.java
-│       └── resources/application.properties
-├── msvc-receta/
-│   ├── pom.xml
-│   └── src/main/
-│       ├── java/cl/recetaya/receta/
-│       │   ├── controller/
-│       │   ├── dto/
-│       │   ├── model/
-│       │   ├── repository/
-│       │   ├── service/
-│       │   └── MsvcRecetaApplication.java
-│       └── resources/application.properties
-├── msvc-inventario/
-│   ├── pom.xml
-│   └── src/main/
-│       ├── java/cl/recetaya/inventario/
-│       │   ├── controller/
-│       │   ├── dto/
-│       │   ├── model/
-│       │   ├── repository/
-│       │   ├── service/
-│       │   └── MsvcInventarioApplication.java
-│       └── resources/application.properties
-├── msvc-dispensacion/
-│   ├── pom.xml
-│   └── src/main/
-│       ├── java/cl/recetaya/dispensacion/
-│       │   ├── controller/
-│       │   ├── dto/
-│       │   ├── model/
-│       │   ├── repository/
-│       │   ├── service/
-│       │   └── MsvcDispensacionApplication.java
-│       └── resources/application.properties
-└── README.md
+```powershell
+Copy-Item .env.example .env
+# Editar .env: definir cinco contraseñas seguras distintas antes de iniciar.
+docker compose up --build -d
+docker compose ps
 ```
 
-## 🗃️ Modelo de datos
+| Servicio | GET local | Consola H2 | JDBC URL MySQL | Usuario MySQL |
+|---|---|---|---|---|
+| Usuario | `localhost:8081/api/usuarios` | `localhost:8081/h2-console` | `jdbc:mysql://mysql-usuario:3306/usuariodb` | `recetaya_usuario` |
+| Receta | `localhost:8082/api/recetas` | `localhost:8082/h2-console` | `jdbc:mysql://mysql-receta:3306/recetadb` | `recetaya_receta` |
+| Inventario | `localhost:8083/api/inventarios` | `localhost:8083/h2-console` | `jdbc:mysql://mysql-inventario:3306/inventariodb` | `recetaya_inventario` |
+| Dispensación | `localhost:8084/api/dispensaciones` | `localhost:8084/h2-console` | `jdbc:mysql://mysql-dispensacion:3306/dispensaciondb` | `recetaya_dispensacion` |
 
-| Entidad | Atributos principales |
-|---|---|
-| `Usuario` | `id`, `nombre`, `email`, `rol`, `activo` |
-| `Receta` | `id`, `medicoId`, `pacienteId`, `medicamentoId`, `sucursal`, `estado` |
-| `Inventario` | `id`, `medicamentoId`, `medicamento`, `sucursal`, `stockDisponible`, `stockReservado` |
-| `Dispensacion` | `id`, `recetaId`, `farmaceuticoId`, `fecha`, `estado` |
+En H2 Console escribir manualmente **Driver Class** `com.mysql.cj.jdbc.Driver`, URL y usuario de la tabla, y contraseña del servicio. No utilizar `jdbc:h2:mem:...` para consultar MySQL. La consola es una interfaz JDBC, no una segunda base de datos sincronizada. Usar datos ficticios. No exponerla a Internet.
 
-La entidad `Receta` referencia a otros servicios mediante identificadores numéricos. **Esos identificadores no constituyen relaciones `@ManyToOne` entre bases separadas.**
+## 2. AWS Academy (configuración inicial)
 
-**Estados de receta:** `PENDIENTE_RESERVA` → `RESERVADA` → `DISPENSADA`. También se contempla `SIN_STOCK`.
-
-## ⚙️ Requisitos y ejecución local
-
-1. Instalar **JDK 21**, **Git** y, opcionalmente, VS Code y Postman.
-2. Clonar el repositorio:
+1. En Learner Lab, usar una VPC con acceso saliente a Internet y dos subredes en distintas zonas para el ALB interno. Crear **una sola EC2** Amazon Linux 2023 x86_64, preferiblemente 8 GB de RAM o más si el presupuesto lo permite, con IPv4 pública para SSH. Asociar el perfil de instancia permitido por el laboratorio (p. ej. `LabInstanceProfile`) que pueda publicar en SQS. Configurar IMDSv2 con hop limit 2 para el SDK dentro del contenedor. No incluir claves AWS en imágenes.
+2. Security groups: EC2 TCP 22 solo desde tu IP (el pipeline añade y retira temporalmente la IP del runner); TCP 8081–8084 **solo desde el SG del ALB**. SG del ALB: TCP 80 solo desde el SG del VPC Link. No publicar 3306 ni puertos de Swarm a Internet. El SG del VPC Link debe permitir salida al ALB y el del ALB salida hacia los cuatro puertos EC2. Conservar salida HTTPS para GHCR/SQS.
+3. Instalar Docker y activar Swarm en la EC2. Reingresar por SSH después de agregar el usuario al grupo Docker:
 
 ```bash
-git clone <URL-DE-TU-REPOSITORIO>
-cd RecetaYa
+sudo dnf install -y docker
+sudo systemctl enable --now docker
+sudo usermod -aG docker ec2-user
+# Salir y volver a conectar por SSH.
+docker swarm init --advertise-addr IP_PRIVADA_EC2
+docker node ls
 ```
 
-3. En **cuatro terminales distintas**, iniciar un servicio por terminal. En Windows PowerShell:
+4. Crear un **Application Load Balancer interno** en las dos subredes. Crear cuatro target groups tipo Instance, HTTP, puerto 8081/8082/8083/8084, registrar la misma EC2 en cada uno y configurar health check GET con los endpoints de la tabla (HTTP 200). En el listener HTTP:80 crear una regla por recurso (por ejemplo `/api/usuarios` y `/api/usuarios/*` hacia usuario); repetir para recetas, inventarios y dispensaciones. Acción predeterminada: respuesta fija 404. Nunca enrutar `/h2-console`. Guardar el ARN del listener.
+5. En Amazon API Gateway crear un **VPC Link para HTTP API**, seleccionar las subredes y SG del VPC Link y esperar estado AVAILABLE. Guardar ID. El pipeline crea la HTTP API, integración privada, stage `$default` y rutas protegidas con `AWS_IAM`. No se necesita Nginx.
+6. Identificar el ARN del rol Lambda permitido (p. ej. `LabRole`): necesita confianza para Lambda, `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes`, `s3:PutObject` y opcionalmente permisos CloudWatch Logs. El usuario de Academy debe poder usar `iam:PassRole`, gestionar S3/SQS/Lambda/API Gateway y reglas SG. Confirmar disponibilidad de ALB/VPC Link e IAM en tu laboratorio antes del despliegue; no todos los permisos están garantizados.
 
-```powershell
-# Terminal 1 — Usuario
-cd msvc-usuario
-.\mvnw.cmd spring-boot:run
-```
+## 3. GitHub Actions
 
-```powershell
-# Terminal 2 — Receta (desde RecetaYa)
-cd msvc-receta
-.\mvnw.cmd spring-boot:run
-```
+Crear environment `academy` en Settings → Environments. Configurar:
 
-```powershell
-# Terminal 3 — Inventario (desde RecetaYa)
-cd msvc-inventario
-.\mvnw.cmd spring-boot:run
-```
-
-```powershell
-# Terminal 4 — Dispensación (desde RecetaYa)
-cd msvc-dispensacion
-.\mvnw.cmd spring-boot:run
-```
-
-> Las instrucciones anteriores suponen que cada terminal nueva comienza en la raíz `RecetaYa`. Conservar encendidos los servicios de Usuario, Receta e Inventario es necesario para que Dispensación pueda comunicarse con ellos.
-
-### Compilar, probar y empaquetar con Maven
-
-Ejecutar desde **cada carpeta de microservicio**:
-
-```powershell
-.\mvnw.cmd clean
-.\mvnw.cmd test
-.\mvnw.cmd package
-```
-
-Si compila correctamente, Maven genera un archivo `.jar` en la carpeta `target/` del servicio correspondiente. No se deben omitir las pruebas para demostrar correctamente el ciclo de vida con Maven.
-
-## 🧪 APIs REST
-
-### 👤 Usuario — `http://localhost:8081`
-
-| Método | Endpoint | Acción |
-|---|---|---|
-| GET | `/api/usuarios` | Listar usuarios |
-| GET | `/api/usuarios/{id}` | Consultar usuario |
-| POST | `/api/usuarios` | Crear usuario |
-| PUT | `/api/usuarios/{id}` | Actualizar usuario |
-| DELETE | `/api/usuarios/{id}` | Eliminar usuario |
-
-### 📋 Receta — `http://localhost:8082`
-
-| Método | Endpoint | Acción |
-|---|---|---|
-| GET | `/api/recetas` | Listar recetas |
-| GET | `/api/recetas/{id}` | Consultar receta |
-| GET | `/api/recetas/medico/{id}` | Consultar por médico |
-| GET | `/api/recetas/estado/{estado}` | Filtrar por estado |
-| POST | `/api/recetas` | Crear receta |
-| PUT | `/api/recetas/{id}` | Actualizar receta pendiente |
-| PATCH | `/api/recetas/{id}/estado?estado=RESERVADA` | Actualizar estado (provisional) |
-| DELETE | `/api/recetas/{id}` | Eliminar receta pendiente |
-
-### 💊 Inventario — `http://localhost:8083`
-
-| Método | Endpoint | Acción |
-|---|---|---|
-| GET | `/api/inventarios` | Listar inventarios |
-| GET | `/api/inventarios/{id}` | Consultar inventario |
-| GET | `/api/inventarios/sucursal?nombre=Santiago Centro` | Filtrar por sucursal |
-| GET | `/api/inventarios/medicamento/{id}?sucursal=Santiago Centro` | Buscar medicamento en sucursal |
-| POST | `/api/inventarios` | Registrar medicamento |
-| PUT | `/api/inventarios/{id}` | Actualizar inventario |
-| PATCH | `/api/inventarios/{id}/reservar` | Reservar stock |
-| PATCH | `/api/inventarios/{id}/liberar` | Liberar reserva |
-| PATCH | `/api/inventarios/{id}/dispensar` | Descontar stock reservado |
-| DELETE | `/api/inventarios/{id}` | Eliminar inventario sin reservas |
-
-### 🧾 Dispensación — `http://localhost:8084`
-
-| Método | Endpoint | Acción |
-|---|---|---|
-| GET | `/api/dispensaciones` | Listar dispensaciones |
-| GET | `/api/dispensaciones/{id}` | Consultar dispensación |
-| GET | `/api/dispensaciones/receta/{recetaId}` | Buscar por receta |
-| GET | `/api/dispensaciones/farmaceutico/{id}` | Buscar por farmacéutico |
-| POST | `/api/dispensaciones` | Dispensar receta reservada |
-| PUT | `/api/dispensaciones/{id}` | Corregir farmacéutico |
-| DELETE | `/api/dispensaciones/{id}` | Eliminar registro administrativo local |
-
-## 🔁 Prueba básica del flujo en Postman
-
-**1. Registrar un médico**
-
-```http
-POST http://localhost:8081/api/usuarios
-Content-Type: application/json
-```
-
-```json
-{
-  "nombre": "Carlos Ramirez",
-  "email": "carlos@recetaya.cl",
-  "rol": "MEDICO",
-  "activo": true
-}
-```
-
-**2. Registrar un farmacéutico**
-
-```http
-POST http://localhost:8081/api/usuarios
-Content-Type: application/json
-```
-
-```json
-{
-  "nombre": "Ana Torres",
-  "email": "ana@recetaya.cl",
-  "rol": "FARMACEUTICO",
-  "activo": true
-}
-```
-
-**3. Registrar el medicamento**
-
-```http
-POST http://localhost:8083/api/inventarios
-Content-Type: application/json
-```
-
-```json
-{
-  "medicamentoId": 10,
-  "medicamento": "Paracetamol 500 mg",
-  "sucursal": "Santiago Centro",
-  "stockDisponible": 20,
-  "stockReservado": 0
-}
-```
-
-**4. Emitir la receta** (ajustar `medicoId` al ID devuelto por Usuario)
-
-```http
-POST http://localhost:8082/api/recetas
-Content-Type: application/json
-```
-
-```json
-{
-  "medicoId": 1,
-  "pacienteId": 100,
-  "medicamentoId": 10,
-  "sucursal": "Santiago Centro"
-}
-```
-
-**5. Reservar una unidad** (ajustar el ID del inventario):
-
-```http
-PATCH http://localhost:8083/api/inventarios/1/reservar
-Content-Type: application/json
-```
-
-```json
-{"cantidad": 1}
-```
-
-**6. Marcar la receta como reservada** (paso manual provisional):
-
-```http
-PATCH http://localhost:8082/api/recetas/1/estado?estado=RESERVADA
-```
-
-**7. Registrar la dispensación** (ajustar IDs reales):
-
-```http
-POST http://localhost:8084/api/dispensaciones
-Content-Type: application/json
-```
-
-```json
-{
-  "recetaId": 1,
-  "farmaceuticoId": 2
-}
-```
-
-**8. Comprobar resultados:** consultar `GET /api/recetas/1`, `GET /api/inventarios/1` y `GET /api/dispensaciones` en sus respectivos puertos.
-
-> **Limitación importante:** las reservas actualmente se acumulan por medicamento y sucursal, **no están asociadas a un `recetaId` concreto**. La operación de dispensación no es atómica entre microservicios; el ejemplo sirve para la demostración local y requiere mejoras de consistencia e idempotencia para escenarios reales.
-
-## 🗄️ Consolas H2
-
-| Servicio | Consola | JDBC URL | Usuario |
-|---|---|---|---|
-| Usuario | http://localhost:8081/h2-console | `jdbc:h2:mem:usuariosdb` | `sa` |
-| Receta | http://localhost:8082/h2-console | `jdbc:h2:mem:recetasdb` | `sa` |
-| Inventario | http://localhost:8083/h2-console | `jdbc:h2:mem:inventariodb` | `sa` |
-| Dispensación | http://localhost:8084/h2-console | `jdbc:h2:mem:dispensacionesdb` | `sa` |
-
-**Contraseña:** vacía en las cuatro bases. Cada consola está disponible mientras su microservicio esté ejecutándose.
-
-```sql
--- Ejecutar dentro de la consola correspondiente.
-SELECT * FROM USUARIOS;
-SELECT * FROM RECETAS;
-SELECT * FROM INVENTARIOS;
-SELECT * FROM DISPENSACIONES;
-```
-
-> Las bases `jdbc:h2:mem:` **no conservan registros al detener la aplicación**. Los `SELECT` deben ejecutarse en la consola de su base correspondiente; no todas las tablas existen en una sola H2.
-
-## 📦 Formato de respuestas y errores
-
-Las respuestas de la API utilizan un objeto con `mensaje`, `datos` y `fecha`:
-
-```json
-{
-  "mensaje": "Usuario creado correctamente",
-  "datos": {
-    "id": 1,
-    "nombre": "Carlos Ramirez",
-    "email": "carlos@recetaya.cl",
-    "rol": "MEDICO",
-    "activo": true
-  },
-  "fecha": "2026-10-10T18:00:00"
-}
-```
-
-| Código HTTP | Significado |
+| Variables | Secrets |
 |---|---|
-| `200 OK` | Consulta, actualización o eliminación con mensaje |
-| `201 Created` | Registro creado |
-| `400 Bad Request` | Datos inválidos o rol no permitido |
-| `404 Not Found` | Registro inexistente |
-| `409 Conflict` | Duplicado, transición inválida o stock insuficiente |
-| `502 Bad Gateway` / `503 Service Unavailable` | Fallo de integración con otro servicio, según el caso |
+| `AWS_REGION`, `LAMBDA_ROLE_ARN` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
+| `SSH_HOST` (IP/DNS público), `SSH_USER` (`ec2-user`), `EC2_SG_ID` | `SSH_KEY` (PEM privado), `SSH_KNOWN_HOSTS` (línea de host verificada) |
+| `VPC_LINK_ID`, `ALB_LISTENER_ARN` | `DB_ROOT_PASSWORD`, `DB_USUARIO_PASSWORD`, `DB_RECETA_PASSWORD`, `DB_INVENTARIO_PASSWORD`, `DB_DISPENSACION_PASSWORD` |
 
-## 🌿 Control de versiones
+Verificar la huella SSH del servidor por un canal confiable antes de guardar known_hosts. No desactivar la verificación. Renovar las tres credenciales temporales cuando expire la sesión Academy. Mantener contraseñas de BD estables después del primer despliegue (los volúmenes MySQL no cambian usuarios automáticamente).
 
-Estructura de ramas recomendada para la evaluación:
+- Push a `feature/*`, `develop` y PR: compilación, pruebas Maven (incluida Lambda Java) y construcción de las cuatro imágenes.
+- Push a `main`: además publica imágenes GHCR por SHA, provisiona SQS/S3/Lambda, despliega Swarm, configura API Gateway y comprueba endpoints con y sin firma AWS. El ALB, VPC, EC2 y VPC Link son prerrequisitos manuales.
+- El runner usa SSH temporal /32; revisar y eliminar la regla si una cancelación impide la limpieza. El GITHUB_TOKEN se usa para GHCR; si el registro privado rechaza el pull, revisar permisos del paquete. No compartir credenciales en capturas.
 
-```text
-main
-└── develop
-    ├── feature/usuario
-    ├── feature/receta
-    ├── feature/inventario
-    └── feature/dispensacion
-```
+## 4. Pruebas y evidencias
 
-Ejemplo de comandos:
+En Postman usar la URL HTTPS que aparece en el resumen del pipeline. Authorization → AWS Signature: AccessKey, SecretKey, Session Token de Academy, región y Service Name `execute-api`. El rol que firma requiere `execute-api:Invoke`. Sin firma debe responder 401/403; con firma válida, probar los cuatro GET.
+
+Flujo de ejemplo (IDs devueltos por cada POST, datos ficticios):
+
+- `POST /api/usuarios`: `{"nombre":"Medico Demo","email":"medico-demo@example.com","rol":"MEDICO","activo":true}`.
+- `POST /api/recetas`: `{"medicoId":1,"medicamentoId":1,"sucursal":"Centro"}` (reemplazar ID médico).
+- `POST /api/recetas/1/notificar`: devuelve HTTP 202 y `messageId` (reemplazar ID receta). SQS entrega a Lambda, que crea `recetas/1.json` en el bucket privado `recetaya-ACCOUNT-REGION`. Verificar el objeto S3; CloudWatch Logs es evidencia adicional, no dependencia del negocio. SQS puede entregar repetidos; la misma clave de S3 se sobrescribe. No equivale a una notificación clínica real.
+- Para consultar H2 en AWS, cerrar Compose local y usar túnel SSH: `ssh -i clave.pem -L 8081:127.0.0.1:8081 -L 8082:127.0.0.1:8082 -L 8083:127.0.0.1:8083 -L 8084:127.0.0.1:8084 ec2-user@IP_EC2`. Abrir las consolas locales de la tabla. No usar el gateway para H2.
 
 ```bash
-git checkout -b develop
-git checkout -b feature/inventario
-git add .
-git commit -m "feat(inventario): implementar CRUD y reserva de stock"
-git push -u origin feature/inventario
+docker node ls
+docker stack services recetaya
+docker service scale recetaya_msvc-receta=3
+docker service ps recetaya_msvc-receta
+# Repetir GET concurrentes mediante Postman o curl firmado y comprobar respuestas.
+docker service scale recetaya_msvc-receta=1
 ```
 
-## ✅ Evidencias para la Evaluación Parcial N.º 2
+**Rúbrica:** IE1 Dockerfiles; IE2 Compose y endpoints; IE3 stack; IE4–6 Actions; IE7 Swarm; IE8–9 escalado y decisiones; IE10–14 Lambda/SQS/API Gateway/S3; IE15 flujo completo; IE16–17 video de 3–8 minutos con ambas voces. Con una sola EC2 hay un manager que ejecuta tareas, pero no un worker separado: IE7 queda parcialmente cubierto y no existe tolerancia a la caída del host. Para cumplirlo completamente se necesita otro nodo (o autorización explícita del docente para la alternativa). Las bases persisten en volúmenes de esa EC2, no ofrecen HA ni replicación. El escalado no garantiza consistencia transaccional distribuida.
 
-- Código de los cuatro microservicios y sus dependencias en `pom.xml`.
-- Arquitectura por capas y persistencia con H2 y JPA/Hibernate.
-- Pruebas de CRUD y errores HTTP mediante Postman.
-- Demostración de comunicación local entre microservicios.
-- Ejecución de comandos Maven y generación de archivos `.jar`.
-- Repositorio(s) GitHub con instrucciones reproducibles.
-- Video de presentación de **3 a 8 minutos**, con narración de los estudiantes.
+Al terminar, eliminar recursos que no se necesiten (API, VPC Link, ALB, target groups, EC2, Lambda, SQS y S3 tras respaldar/vaciar sus objetos) para evitar consumir crédito. No borrar volúmenes con datos sin respaldo. El encargo pide varios enlaces de GitHub; confirmar si el profesor acepta el monorepo.
 
-## 🚧 Mejoras pendientes
+Proyecto académico · Duoc UC · JVY0101
 
-- Asociar cada reserva de inventario a una receta (`recetaId`) para evitar doble consumo.
-- Manejar fallos parciales, reintentos e idempotencia entre servicios.
-- Implementar relaciones JPA reales dentro de una misma base cuando el modelo las necesite.
-- Incorporar autenticación y autorización, si se requiere cumplir el caso original completo.
-- Incorporar reserva asíncrona con mensajería, si se retoma el alcance original en nube.
+### Lambda Java
 
----
+`recetaya-lambda` es un módulo Maven independiente (sin servidor Spring Boot). Consume SQS con `RequestHandler<SQSEvent, Void>` y escribe el comprobante JSON en S3.
 
-<div align="center">
+```powershell
+cd recetaya-lambda
+.\mvnw.cmd clean verify
+```
 
-**💊 RecetaYa · Proyecto académico de microservicios Java y Spring Boot**
-
-*Desarrollado para fines educativos y ejecución local.*
-
-</div>
+Artefacto: `target/recetaya-lambda.jar`. Runtime AWS: `java21`; handler: `cl.recetaya.lambda.RecetaHandler::handleRequest`; variable `BUCKET`; memoria 512 MB; timeout 30 s. El pipeline publica el JAR y configura el trigger SQS. No requiere contenedor Compose ni puerto. Si falla el procesamiento, Lambda devuelve un error para que SQS reintente.

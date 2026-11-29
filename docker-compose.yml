@@ -1,0 +1,235 @@
+version: "3.8"
+services:
+  mysql-usuario:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: usuariodb
+      MYSQL_USER: recetaya_usuario
+      MYSQL_PASSWORD: ${DB_USUARIO_PASSWORD:?Configurar DB_USUARIO_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Configurar DB_ROOT_PASSWORD}
+    volumes:
+      - mysql-usuario-data:/var/lib/mysql
+    command: ["--innodb-buffer-pool-size=128M", "--max-connections=40"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" \"$$MYSQL_DATABASE\" -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - db-usuario
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      restart_policy:
+        condition: any
+
+  msvc-usuario:
+    image: ${REGISTRY:-recetaya}/msvc-usuario:${TAG:-local}
+    build: ./msvc-usuario
+    environment:
+      SPRING_PROFILES_ACTIVE: mysql
+      DB_URL: jdbc:mysql://mysql-usuario:3306/usuariodb
+      DB_USER: recetaya_usuario
+      DB_PASSWORD: ${DB_USUARIO_PASSWORD:?Configurar DB_USUARIO_PASSWORD}
+      H2_CONSOLE_ENABLED: ${H2_CONSOLE_ENABLED:-false}
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx256m
+      SERVICIOS_RECETA_URL: http://msvc-receta:8082
+      SERVICIOS_INVENTARIO_URL: http://msvc-inventario:8083
+      SERVICIOS_DISPENSACION_URL: http://msvc-dispensacion:8084
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8081:8081"
+    networks:
+      - backend
+      - db-usuario
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      update_config:
+        parallelism: 1
+        order: start-first
+        failure_action: rollback
+
+  mysql-receta:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: recetadb
+      MYSQL_USER: recetaya_receta
+      MYSQL_PASSWORD: ${DB_RECETA_PASSWORD:?Configurar DB_RECETA_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Configurar DB_ROOT_PASSWORD}
+    volumes:
+      - mysql-receta-data:/var/lib/mysql
+    command: ["--innodb-buffer-pool-size=128M", "--max-connections=40"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" \"$$MYSQL_DATABASE\" -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - db-receta
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      restart_policy:
+        condition: any
+
+  msvc-receta:
+    image: ${REGISTRY:-recetaya}/msvc-receta:${TAG:-local}
+    build: ./msvc-receta
+    environment:
+      SPRING_PROFILES_ACTIVE: mysql
+      DB_URL: jdbc:mysql://mysql-receta:3306/recetadb
+      DB_USER: recetaya_receta
+      DB_PASSWORD: ${DB_RECETA_PASSWORD:?Configurar DB_RECETA_PASSWORD}
+      H2_CONSOLE_ENABLED: ${H2_CONSOLE_ENABLED:-false}
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx256m
+      SERVICIOS_USUARIO_URL: http://msvc-usuario:8081
+      SERVICIOS_INVENTARIO_URL: http://msvc-inventario:8083
+      SERVICIOS_DISPENSACION_URL: http://msvc-dispensacion:8084
+      RECETAYA_QUEUE_URL: ${QUEUE_URL:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8082:8082"
+    networks:
+      - backend
+      - db-receta
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      update_config:
+        parallelism: 1
+        order: start-first
+        failure_action: rollback
+
+  mysql-inventario:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: inventariodb
+      MYSQL_USER: recetaya_inventario
+      MYSQL_PASSWORD: ${DB_INVENTARIO_PASSWORD:?Configurar DB_INVENTARIO_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Configurar DB_ROOT_PASSWORD}
+    volumes:
+      - mysql-inventario-data:/var/lib/mysql
+    command: ["--innodb-buffer-pool-size=128M", "--max-connections=40"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" \"$$MYSQL_DATABASE\" -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - db-inventario
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      restart_policy:
+        condition: any
+
+  msvc-inventario:
+    image: ${REGISTRY:-recetaya}/msvc-inventario:${TAG:-local}
+    build: ./msvc-inventario
+    environment:
+      SPRING_PROFILES_ACTIVE: mysql
+      DB_URL: jdbc:mysql://mysql-inventario:3306/inventariodb
+      DB_USER: recetaya_inventario
+      DB_PASSWORD: ${DB_INVENTARIO_PASSWORD:?Configurar DB_INVENTARIO_PASSWORD}
+      H2_CONSOLE_ENABLED: ${H2_CONSOLE_ENABLED:-false}
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx256m
+      SERVICIOS_USUARIO_URL: http://msvc-usuario:8081
+      SERVICIOS_RECETA_URL: http://msvc-receta:8082
+      SERVICIOS_DISPENSACION_URL: http://msvc-dispensacion:8084
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8083:8083"
+    networks:
+      - backend
+      - db-inventario
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      update_config:
+        parallelism: 1
+        order: start-first
+        failure_action: rollback
+
+  mysql-dispensacion:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: dispensaciondb
+      MYSQL_USER: recetaya_dispensacion
+      MYSQL_PASSWORD: ${DB_DISPENSACION_PASSWORD:?Configurar DB_DISPENSACION_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Configurar DB_ROOT_PASSWORD}
+    volumes:
+      - mysql-dispensacion-data:/var/lib/mysql
+    command: ["--innodb-buffer-pool-size=128M", "--max-connections=40"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" \"$$MYSQL_DATABASE\" -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - db-dispensacion
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      restart_policy:
+        condition: any
+
+  msvc-dispensacion:
+    image: ${REGISTRY:-recetaya}/msvc-dispensacion:${TAG:-local}
+    build: ./msvc-dispensacion
+    environment:
+      SPRING_PROFILES_ACTIVE: mysql
+      DB_URL: jdbc:mysql://mysql-dispensacion:3306/dispensaciondb
+      DB_USER: recetaya_dispensacion
+      DB_PASSWORD: ${DB_DISPENSACION_PASSWORD:?Configurar DB_DISPENSACION_PASSWORD}
+      H2_CONSOLE_ENABLED: ${H2_CONSOLE_ENABLED:-false}
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx256m
+      SERVICIOS_USUARIO_URL: http://msvc-usuario:8081
+      SERVICIOS_RECETA_URL: http://msvc-receta:8082
+      SERVICIOS_INVENTARIO_URL: http://msvc-inventario:8083
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8084:8084"
+    networks:
+      - backend
+      - db-dispensacion
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      update_config:
+        parallelism: 1
+        order: start-first
+        failure_action: rollback
+
+networks:
+  backend: {}
+  db-usuario: {}
+  db-receta: {}
+  db-inventario: {}
+  db-dispensacion: {}
+volumes:
+  mysql-usuario-data: {}
+  mysql-receta-data: {}
+  mysql-inventario-data: {}
+  mysql-dispensacion-data: {}
