@@ -185,7 +185,7 @@ jobs:
           {
             python -c 'import os,shlex; keys="REGISTRY TAG DB_ROOT_PASSWORD DB_USUARIO_PASSWORD DB_RECETA_PASSWORD DB_INVENTARIO_PASSWORD DB_DISPENSACION_PASSWORD QUEUE_URL AWS_REGION BIND_ADDR H2_CONSOLE_ENABLED".split(); assert all(os.environ[k] for k in keys); print("\n".join("export "+k+"="+shlex.quote(os.environ[k]) for k in keys))'
             printf 'echo %q | docker login ghcr.io -u %q --password-stdin\n' "$TOKEN" "$GITHUB_ACTOR"
-            echo 'cd ~/recetaya && docker stack deploy --with-registry-auth --detach=true -c docker-compose.yml recetaya'
+            echo 'cd ~/recetaya && docker stack deploy --with-registry-auth -c docker-compose.yml recetaya'
             echo 'docker logout ghcr.io >/dev/null'
           } | ssh "$host" bash -se
           ssh "$host" bash -se <<'REMOTE'
